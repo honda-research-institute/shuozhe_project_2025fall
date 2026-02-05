@@ -3,6 +3,19 @@ output/
 outputs/
 wandb/
 BIG-bench/
+.env
+
+# System/Local environment artifacts
+.bash_history
+.dotnet/
+.gitconfig
+.gnupg/
+.nv/
+.ssh/
+.triton/
+.vscode-server/
+*.pdf
+logs/
 
 ##### Python.gitignore #####
 # Byte-compiled / optimized / DLL files
