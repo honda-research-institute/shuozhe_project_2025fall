@@ -1,4 +1,29 @@
-"""Reward functions for GRPO training."""
+"""
+Reward Functions for GRPO Training
+
+This module implements various reward functions used in Group Relative Policy Optimization
+to guide the model toward generating high-quality reasoning outputs.
+
+All reward functions follow the same signature:
+    def reward_func(completions: list, solution: list[str] = None, **kwargs) -> list[float]
+    
+Args:
+    completions: List of generated completions, each formatted as:
+                 [{"role": "assistant", "content": "<think>...</think><answer>...</answer>"}]
+    solution: Ground truth solutions (optional, used by accuracy rewards)
+    **kwargs: Additional dataset columns (e.g., verification_info for code)
+    
+Returns:
+    List of float rewards, one per completion, typically in range [-1, 1]
+
+Reward Function Categories:
+    1. Correctness: accuracy_reward
+    2. Format: format_reward, tag_count_reward, code_format_reward
+    3. Quality: reasoning_steps_reward
+    4. Efficiency: len_reward, cosine_scaled_reward
+    5. Style: repetition_penalty_reward
+    6. Execution: code_reward
+"""
 
 import asyncio
 import json
@@ -20,7 +45,41 @@ from utils import is_e2b_available
 
 
 def accuracy_reward(completions, solution, **kwargs):
-    """Reward function that checks if the completion is the same as the ground truth."""
+    """
+    Reward function that verifies mathematical correctness.
+    
+    This function uses symbolic math verification to check if the model's answer
+    matches the ground truth, handling various equivalent representations.
+    
+    Process:
+        1. Parse ground truth using LaTeX extraction
+        2. Parse model's answer from completion with normalization
+        3. Verify equivalence using symbolic math (e.g., 1/2 == 0.5)
+    
+    Features:
+        - Handles boxed answers: \boxed{42}
+        - Normalizes LaTeX: \frac{1}{2} vs 0.5
+        - Ignores malformed operators
+        - Supports equations and units
+    
+    Args:
+        completions: List of model-generated completions
+        solution: List of ground truth solutions (one per completion)
+        **kwargs: Additional unused arguments
+        
+    Returns:
+        List of rewards:
+        - 1.0: Answer is mathematically correct
+        - 0.0: Answer is incorrect or verification failed
+        - 1.0: Ground truth unparseable (skip example)
+        
+    Example:
+        >>> completions = [[{"content": "<answer>\\boxed{42}</answer>"}]]
+        >>> solution = ["42"]
+        >>> accuracy_reward(completions, solution)
+        [1.0]
+    """
+    # Extract text content from completion messages
     contents = [completion[0]["content"] for completion in completions]
     rewards = []
     for content, sol in zip(contents, solution):
@@ -68,7 +127,36 @@ def accuracy_reward(completions, solution, **kwargs):
 
 
 def format_reward(completions, **kwargs):
-    """Reward function that checks if the reasoning process is enclosed within <think> and </think> tags, while the final answer is enclosed within <answer> and </answer> tags."""
+    """
+    Reward function that enforces structured reasoning format.
+    
+    This function checks if the model's output follows the required structure:
+    <think>\nreasoning process\n</think>\n<answer>final answer</answer>
+    
+    The system prompt typically provides <think> tag, so we only verify the
+    closing </think> tag to confirm proper structure.
+    
+    Scoring:
+        - 1.0: Exactly one </think> tag with proper newlines
+        - 0.0: Missing, malformed, or multiple </think> tags
+    
+    Why this matters:
+        - Ensures separation of reasoning from final answer
+        - Enables parsing of reasoning traces
+        - Maintains consistency across outputs
+    
+    Args:
+        completions: List of model-generated completions
+        **kwargs: Additional unused arguments
+        
+    Returns:
+        List of rewards (0.0 or 1.0)
+        
+    Example:
+        Good: "<think>\nStep 1: ...\n</think>\n<answer>42</answer>" → 1.0
+        Bad:  "<think>Step 1: ...</think><answer>42</answer>" → 0.0 (missing newlines)
+        Bad:  "Step 1: ... Answer: 42" → 0.0 (no tags)
+    """
     
     def count_tags(text: str) -> float:
         count = 0.0
@@ -271,6 +359,46 @@ def get_cosine_scaled_reward(
     max_value_correct: float = 1.0,
     max_len: int = 1000,
 ):
+    """
+    Factory function that creates a length-aware quality reward function.
+    
+    This reward function uses a cosine schedule to balance answer quality with length:
+    - Shorter correct answers receive higher rewards (conciseness)
+    - Longer correct answers receive lower rewards (over-explanation)
+    - Shorter incorrect answers receive higher penalties (confident but wrong)
+    - Longer incorrect answers receive lower penalties (at least showing work)
+    
+    The cosine schedule provides smooth transitions and avoids cliff effects.
+    
+    Mathematical Formula:
+        progress = len(completion) / max_len
+        cosine = cos(progress * π)
+        reward = min_value + 0.5 * (max_value - min_value) * (1 + cosine)
+    
+    Behavior:
+        At len=0:       cosine=1.0  → reward = max_value
+        At len=max_len: cosine=-1.0 → reward = min_value
+        At len=max_len/2: cosine=0  → reward = (min_value + max_value) / 2
+    
+    Args:
+        min_value_wrong: Reward for longest incorrect answer (default: -1.0)
+        max_value_wrong: Reward for shortest incorrect answer (default: -0.5)
+        min_value_correct: Reward for longest correct answer (default: 0.5)
+        max_value_correct: Reward for shortest correct answer (default: 1.0)
+        max_len: Length threshold for scaling (default: 1000 chars)
+        
+    Returns:
+        Reward function that takes (completions, solution, **kwargs) -> list[float]
+        
+    Example:
+        >>> reward_fn = get_cosine_scaled_reward(
+        ...     min_value_correct=0.5, max_value_correct=1.0, max_len=500
+        ... )
+        >>> # Short correct answer (50 chars):
+        >>> reward_fn([...], ["42"])  # Returns ~0.9
+        >>> # Long correct answer (450 chars):
+        >>> reward_fn([...], ["42"])  # Returns ~0.55
+    """
     def cosine_scaled_reward(completions, solution, **kwargs):
         """Reward function that scales based on completion length using a cosine schedule.
 

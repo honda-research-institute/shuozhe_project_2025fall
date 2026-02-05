@@ -23,9 +23,34 @@ import trl
 @dataclass
 class GRPOConfig(trl.GRPOConfig):
     """
-    args for callbacks, benchmarks etc
+    Extended configuration for Group Relative Policy Optimization training.
+    
+    This class extends TRL's base GRPOConfig with additional parameters for:
+    - Callbacks and benchmarking
+    - Entropy-based exploration
+    - Advanced divergence metrics
+    - Token-level filtering
+    - Adaptive clipping bounds
+    
+    Inherits all parameters from trl.GRPOConfig, including:
+    - num_generations: Number of completions per prompt (default: 6)
+    - temperature: Sampling temperature (default: 0.7)
+    - epsilon: Clipping range for policy updates (default: 0.2)
+    - beta: KL divergence penalty coefficient (default: 0.1)
+    - learning_rate: Optimizer learning rate
+    - max_completion_length: Maximum tokens per generation
+    
+    New Parameters:
+        entropy_coeff: Coefficient for entropy bonus to encourage exploration
+        divergence_type: Type of divergence metric ("kl", "skl", "js")
+        skl_alpha: Interpolation weight for symmetrized KL
+        mask_truncated_completions: Whether to mask incomplete outputs
+        token_entropy_percentile_threshold: Focus updates on uncertain tokens
+        epsilon_low/epsilon_high: Adaptive clipping bounds
+        eval_num_generations: Separate generation count for evaluation
     """
 
+    # Benchmarking and callbacks
     benchmarks: list[str] = field(
         default_factory=lambda: [], metadata={"help": "The benchmarks to run after training."}
     )
@@ -57,16 +82,32 @@ class GRPOConfig(trl.GRPOConfig):
             "determined based on the model configuration. Find the supported values in the vLLM documentation."
         },
     )
+    # Entropy bonus for exploration
+    # Higher values encourage the model to explore diverse reasoning paths
+    # Formula: loss = policy_loss - entropy_coeff * H(policy)
+    # Typical values: 0.0 (no exploration) to 0.1 (high exploration)
     entropy_coeff: float = field(
         default=0.0, 
         metadata={"help": "Coefficient for the entropy bonus to encourage exploration."}
     )
+    
+    # Divergence metric type for regularization
+    # Options:
+    #   "kl": Standard KL divergence D_KL(π || π_ref)
+    #   "skl": Symmetrized KL divergence (more stable)
+    #   "skl_approx": Approximate SKL (faster computation)
+    # SKL prevents policy collapse and explores policy space better
     divergence_type: str = field(
         default="kl",  # Options: "kl", "js", "hellinger"
         metadata={
             "help": "kl, skl_approx, skl"
         },
     )
+    
+    # Interpolation weight for symmetrized KL divergence
+    # π_mixed = alpha * π + (1 - alpha) * π_ref
+    # D_SKL = D_KL(π || π_mixed) + D_KL(π_ref || π_mixed)
+    # Higher alpha emphasizes current policy, lower emphasizes reference
     skl_alpha: float = field(
         default=0.8,
         metadata={
@@ -75,6 +116,9 @@ class GRPOConfig(trl.GRPOConfig):
         },
     )
 
+    # Whether to mask truncated completions in loss computation
+    # When True, tokens after EOS or truncation are excluded from gradients
+    # Prevents learning from incomplete reasoning chains
     mask_truncated_completions: bool = field(
         default=False,
         metadata={
@@ -83,6 +127,12 @@ class GRPOConfig(trl.GRPOConfig):
         },
     )
 
+    # Token-level entropy filtering for selective updates
+    # Only updates tokens with entropy above this percentile
+    # 0.0 = update all tokens
+    # 0.5 = update top 50% most uncertain tokens
+    # 0.9 = update top 10% most uncertain tokens
+    # Helps focus learning on difficult predictions
     token_entropy_percentile_threshold: float = field(
         default=0.0,
         metadata={
@@ -91,6 +141,11 @@ class GRPOConfig(trl.GRPOConfig):
         },
     )
 
+    # Adaptive epsilon bounds for policy clipping
+    # epsilon_low: Conservative clipping when performance is poor
+    # epsilon_high: Aggressive clipping when performance is good
+    # Enables dynamic adjustment of update magnitude
+    # If not set, both default to the base epsilon value
     epsilon_low: Optional[float] = field(
         default=None,
         metadata={

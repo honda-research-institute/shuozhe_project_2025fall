@@ -1,4 +1,27 @@
-# Model arguments
+# ============================================================================
+# GRPO Training Configuration
+# ============================================================================
+# This configuration file defines all hyperparameters for Group Relative
+# Policy Optimization (GRPO) training of reasoning models.
+#
+# Key Sections:
+#   1. Model Configuration: Base model, dtype, attention implementation
+#   2. Dataset Configuration: Training data and system prompts
+#   3. GRPO Training: RL-specific hyperparameters
+#   4. Generation: Sampling parameters for completion generation
+#   5. Optimization: Learning rate, schedules, batch sizes
+#   6. Rewards: Reward functions and their weights
+#   7. Logging: W&B integration and checkpointing
+#
+# Usage:
+#   accelerate launch --config_file recipes/accelerate_configs/zero3.yaml \
+#       src/open_r1/grpo.py recipes/grpo.yaml
+# ============================================================================
+
+# ============================================================================
+# Model Configuration
+# ============================================================================
+# Base model to fine-tune (should be SFT checkpoint or pretrained model)
 model_name_or_path: deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B
 model_revision: main
 torch_dtype: bfloat16

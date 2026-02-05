@@ -11,6 +11,35 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+"""
+GRPO (Group Relative Policy Optimization) Training Script
+
+This script implements the main training loop for GRPO-based reasoning model training.
+GRPO is a reinforcement learning algorithm designed for training language models to
+generate high-quality reasoning outputs with multiple objectives.
+
+Key Features:
+- Multi-objective reward optimization (accuracy, format, length, style)
+- vLLM integration for fast parallel generation
+- Custom reward function registry
+- Wandb logging and experiment tracking
+- Distributed training support via Accelerate
+
+Usage:
+    accelerate launch --config_file recipes/accelerate_configs/zero3.yaml \
+        src/open_r1/grpo.py recipes/grpo.yaml
+
+Algorithm Overview:
+    1. Load pretrained model (typically after SFT)
+    2. For each training batch:
+       a. Generate N completions per prompt
+       b. Compute rewards using multiple reward functions
+       c. Calculate group-relative advantages
+       d. Update policy with clipped objective
+    3. Log metrics and save checkpoints
+
+See README.md for detailed documentation.
+"""
 
 import logging
 import os
@@ -51,24 +80,56 @@ logger = logging.getLogger(__name__)
 class GRPOScriptArguments(ScriptArguments):
     """
     Script arguments for the GRPO training script.
+    
+    This dataclass extends the base ScriptArguments to include GRPO-specific
+    parameters, primarily for configuring reward functions and their behaviors.
 
     Args:
         reward_funcs (`list[str]`):
-            List of reward functions. Possible values: 'accuracy', 'format', 'reasoning_steps', 'cosine', 'repetition_penalty', 'length', 'tag_count', 'code', 'code_format'.
+            List of reward function names to use during training. Each function
+            evaluates a different aspect of the model's output.
+            Possible values:
+            - 'accuracy': Mathematical correctness verification
+            - 'format': Checks for <think></think><answer></answer> structure
+            - 'reasoning_steps': Rewards step-by-step reasoning
+            - 'cosine': Length-aware quality scaling
+            - 'repetition_penalty': Penalizes repeated n-grams
+            - 'length': Encourages conciseness (Kimi-style)
+            - 'tag_count': Ensures single think/answer blocks
+            - 'code': Executes code in sandbox
+            - 'code_format': Checks code formatting
+            
         cosine_min_value_wrong (`float`):
-            Minimum reward for cosine scaling for wrong answers.
+            Minimum reward for cosine scaling when answer is incorrect.
+            Default: 0.0
+            
         cosine_max_value_wrong (`float`):
-            Maximum reward for cosine scaling for wrong answers.
+            Maximum reward for cosine scaling when answer is incorrect.
+            Longer incorrect answers get this value.
+            Default: -0.5 (penalty)
+            
         cosine_min_value_correct (`float`):
-            Minimum reward for cosine scaling for correct answers.
+            Minimum reward for cosine scaling when answer is correct.
+            Longer correct answers get this value.
+            Default: 0.5
+            
         cosine_max_value_correct (`float`):
-            Maximum reward for cosine scaling for correct answers.
+            Maximum reward for cosine scaling when answer is correct.
+            Shorter correct answers get this value.
+            Default: 1.0
+            
         cosine_max_len (`int`):
-            Maximum length for cosine scaling.
+            Maximum length threshold for cosine scaling.
+            Completions longer than this get the minimum reward.
+            Default: 1000 characters
+            
         code_language (`str`):
-            Language for code format reward.
+            Programming language for code format reward.
+            Must be supported by E2B sandbox.
+            Default: 'python'
     """
 
+    # List of reward functions to apply during training
     reward_funcs: list[str] = field(
         default_factory=lambda: ["accuracy", "format", "tag_count"],
         metadata={
@@ -113,7 +174,24 @@ class GRPOScriptArguments(ScriptArguments):
 
 
 def main(script_args, training_args, model_args):
-    # Set seed for reproducibility
+    """
+    Main training function for GRPO.
+    
+    This function orchestrates the entire GRPO training pipeline:
+    1. Setup logging and environment
+    2. Load dataset and tokenizer
+    3. Configure reward functions
+    4. Initialize GRPO trainer
+    5. Run training loop
+    6. Save model and evaluate
+    
+    Args:
+        script_args (GRPOScriptArguments): Script-specific arguments (reward configs)
+        training_args (GRPOConfig): Training configuration (batch size, LR, etc.)
+        model_args (ModelConfig): Model configuration (model path, dtype, etc.)
+    """
+    # Set seed for reproducibility across all random number generators
+    # This ensures deterministic behavior for debugging and reproduction
     set_seed(training_args.seed)
 
     ###############
@@ -159,10 +237,19 @@ def main(script_args, training_args, model_args):
     tokenizer = get_tokenizer(model_args, training_args)
 
     # Get reward functions
+    # Registry maps reward function names (from config) to actual function implementations
+    # Each reward function takes (completions, solution, **kwargs) and returns list of floats
     REWARD_FUNCS_REGISTRY = {
+        # Mathematical correctness - uses math-verify library for symbolic comparison
         "accuracy": accuracy_reward,
+        
+        # Structure compliance - checks for <think>...</think><answer>...</answer> format
         "format": format_reward,
+        
+        # Step-by-step reasoning - rewards "Step 1:", numbered lists, transitions
         "reasoning_steps": reasoning_steps_reward,
+        
+        # Length-aware quality - uses cosine schedule to reward concise correct answers
         "cosine": get_cosine_scaled_reward(
             min_value_wrong=script_args.cosine_min_value_wrong,
             max_value_wrong=script_args.cosine_max_value_wrong,
@@ -182,18 +269,38 @@ def main(script_args, training_args, model_args):
     reward_funcs = [REWARD_FUNCS_REGISTRY[func] for func in script_args.reward_funcs]
 
     # Format into conversation
+    # Converts raw dataset entries into conversational format expected by the model
     def make_conversation(example):
+        """
+        Transform dataset example into conversation format.
+        
+        Each example becomes a list of messages:
+        - Optional system message (instructions for reasoning format)
+        - User message (the problem to solve)
+        
+        The model will generate an assistant message during training.
+        
+        Args:
+            example: Dataset entry with 'problem' field
+            
+        Returns:
+            Dict with 'grpo_prompt' containing formatted messages
+        """
         prompt = []
 
+        # Add system prompt if configured (e.g., instructions for <think></think> format)
         if training_args.system_prompt is not None:
             prompt.append({"role": "system", "content": training_args.system_prompt})
 
+        # Add the actual problem as user message
         prompt.append({"role": "user", "content": example["problem"]})
+        
         return {
             "grpo_prompt":
-                {"prompt": prompt}
+                {"prompt": prompt}  # Wrapped in 'grpo_prompt' for trainer compatibility
         }
 
+    # Apply conversation formatting to entire dataset
     dataset = dataset.map(make_conversation)
 
     for split in dataset:
